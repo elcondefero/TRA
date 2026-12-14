@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+tra - traductor de ingles <-> espanol para la terminal (Kali Linux)
+
+Ejemplos:
+    tra "hello world"
+    echo "good morning" | tra
+    tra                     # modo interactivo
+    tra -r "hola mundo"     # espanol -> ingles
+    tra -f notas.txt -o notas_es.txt
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import textwrap
+import time
+
+__version__ = "1.0"
+
+CACHE_DIR = os.path.expanduser("~/.cache/tra")
+CACHE_FILE = os.path.join(CACHE_DIR, "cache.json")
+MAX_CHUNK = 4500
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+# ------------------------------------------------------------- utilidades
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if COLOR else str(text)
+
+
+def dim(t):    return paint(t, "2")
+def bold(t):   return paint(t, "1")
+def cyan(t):   return paint(t, "36")
+def green(t):  return paint(t, "32")
+def red(t):    return paint(t, "31")
+def yellow(t): return paint(t, "33")
+
+
+class TranslationError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------- cache
+def load_cache():
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_cache(cache):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, ensure_ascii=False)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------ traduccion
+def split_text(text, limit=MAX_CHUNK):
+    """Divide el texto en trozos <= limit respetando frases."""
+    if len(text) <= limit:
+        return [text]
+    parts, buf = [], ""
+    for piece in re.split(r"(?<=[.!?])\s+", text):
+        while len(piece) > limit:
+            parts.append(piece[:limit])
+            piece = piece[limit:]
+        candidate = f"{buf} {piece}".strip() if buf else piece
+        if len(candidate) > limit:
+            parts.append(buf)
+            buf = piece
+        else:
+            buf = candidate
+    if buf:
+        parts.append(buf)
+    return [p for p in parts if p.strip()]
+
+
+def _get_json(url, params, timeout=15):
+    import requests
+    r = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"},
+                     timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _try_gtx(text, source, target):
+    """Endpoint de la app de Google (client=gtx): aguanta mucho mas que el web."""
+    data = _get_json("https://translate.googleapis.com/translate_a/single",
+                     {"client": "gtx", "sl": source, "tl": target,
+                      "dt": "t", "q": text})
+    return "".join(seg[0] for seg in data[0] if seg and seg[0])
+
+
+def _try_mymemory(text, source, target):
+    """Memoria colaborativa. mt=1 fuerza traduccion automatica (evita 'testvalue')."""
+    codes = {"en": "en-GB", "es": "es-ES"}
+    params = {"q": text,
+              "langpair": f"{codes.get(source, source)}|{codes.get(target, target)}",
+              "mt": 1}
+    email = os.environ.get("TRA_EMAIL")
+    if email:
+        params["de"] = email
+    data = _get_json("https://api.mymemory.translated.net/get", params)
+    if data.get("responseStatus") != 200:
+        raise RuntimeError(str(data.get("responseDetails")))
+    out = (data.get("responseData") or {}).get("translatedText") or ""
+    if out.strip().lower() in ("testvalue", "") or out.strip().lower() == text.strip().lower():
+        raise RuntimeError("entrada basura de la memoria")
+    return out
+
+
+def _try_pons(text, source, target):
+    from deep_translator import PonsTranslator
+    res = PonsTranslator(source=source, target=target).translate(text, return_all=False)
+    if isinstance(res, list):
+        res = res[0] if res else None
+    return res
+
+
+ENGINES = (("google-gtx", _try_gtx),
+           ("mymemory", _try_mymemory),
+           ("pons", _try_pons))
+
+
+def translate(text, source, target, cache, use_cache=True):
+    key = f"{source}>{target}\x00{text}"
+    if use_cache and key in cache:
+        return cache[key], True
+
+    errors = []
+    for name, fn in ENGINES:
+        for intento in range(2):
+            try:
+                out = fn(text, source, target)
+                if out and out.strip():
+                    cache[key] = out
+                    return out, False
+                errors.append(f"{name}: respuesta vacia")
+                break
+            except Exception as exc:
+                errors.append(f"{name}: {str(exc)[:120]}")
+                if intento == 0:
+                    time.sleep(2)
+
+    raise TranslationError("ningun motor respondio -> " + " | ".join(errors[-3:]))
+
+
+def translate_document(text, source, target, cache, use_cache=True):
+    chunks = split_text(text)
+    out = []
+    for i, chunk in enumerate(chunks):
+        if i:
+            time.sleep(0.2)
+        res, _ = translate(chunk, source, target, cache, use_cache)
+        out.append(res)
+    return "\n".join(out)
+
+
+def show(result):
+    width = min(shutil.get_terminal_size((100, 24)).columns, 120)
+    for line in result.splitlines():
+        print(cyan(textwrap.fill(line, width=width)) if line.strip() else "")
+
+
+# ------------------------------------------------------------- interactivo
+HELP = f"{bold('Comandos:')}  /r invertir direccion   /h ayuda   /q salir"
+
+
+def interactive(source, target, cache, use_cache=True):
+    try:
+        import readline  # noqa: F401  (historial con flechas)
+    except ImportError:
+        pass
+    print(bold(green("tra")) + dim(f" {__version__} - traductor de terminal"))
+    print(dim(f"Direccion actual: {source} -> {target}   (/r invierte, /q sale)"))
+    while True:
+        try:
+            line = input(cyan(f"{source}> "))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        line = line.strip()
+        if not line:
+            continue
+        cmd = line.lower()
+        if cmd in ("/q", "/quit", "/exit", "/salir"):
+            return 0
+        if cmd in ("/r", "/swap"):
+            source, target = target, source
+            print(dim(f"Direccion: {source} -> {target}"))
+            continue
+        if cmd in ("/h", "/help", "/ayuda"):
+            print(HELP)
+            continue
+        try:
+            result = translate_document(line, source, target, cache, use_cache)
+        except TranslationError as exc:
+            print(red(f"  error: {exc}"), file=sys.stderr)
+            continue
+        show(result)
+
+
+# -------------------------------------------------------------------- main
+def main(argv=None):
+    global COLOR
+    parser = argparse.ArgumentParser(
+        prog="tra",
+        description="Traductor EN<->ES en la terminal. Sin argumentos abre el modo interactivo.",
+        epilog='Ejemplos: tra "hello world" | echo "hi" | tra | tra -r "hola"',
+    )
+    parser.add_argument("texto", nargs="*", help="texto a traducir")
+    parser.add_argument("-r", "--reverse", action="store_true", help="espanol -> ingles")
+    parser.add_argument("-f", "--file", metavar="ARCHIVO", help="traducir un archivo de texto")
+    parser.add_argument("-o", "--output", metavar="ARCHIVO", help="guardar resultado en archivo")
+    parser.add_argument("-n", "--no-cache", action="store_true", help="ignorar la cache")
+    parser.add_argument("--clear-cache", action="store_true", help="borrar la cache y salir")
+    parser.add_argument("--no-color", action="store_true", help="desactivar colores")
+    parser.add_argument("-v", "--version", action="version", version=f"tra {__version__}")
+    args = parser.parse_args(argv)
+
+    if args.no_color:
+        COLOR = False
+
+    if args.clear_cache:
+        try:
+            os.remove(CACHE_FILE)
+            print(green("Cache borrada."))
+        except FileNotFoundError:
+            print(dim("No habia cache."))
+        return 0
+
+    try:
+        import deep_translator  # noqa: F401
+    except ImportError:
+        print(red("Falta la libreria 'deep-translator'."), file=sys.stderr)
+        print("Instalala con:\n  sudo pip3 install --break-system-packages deep-translator",
+              file=sys.stderr)
+        return 2
+
+    source, target = ("es", "en") if args.reverse else ("en", "es")
+    cache = load_cache()
+    use_cache = not args.no_cache
+
+    if args.file:
+        try:
+            with open(args.file, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            print(red(f"No puedo leer {args.file}: {exc}"), file=sys.stderr)
+            return 1
+    elif args.texto:
+        text = " ".join(args.texto)
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        try:
+            return interactive(source, target, cache, use_cache)
+        finally:
+            save_cache(cache)
+
+    text = text.strip()
+    if not text:
+        print(yellow("No hay texto para traducir."), file=sys.stderr)
+        return 1
+
+    try:
+        result = translate_document(text, source, target, cache, use_cache)
+    except TranslationError as exc:
+        print(red(f"Error de traduccion: {exc}"), file=sys.stderr)
+        print(dim("Revisa tu conexion a internet (se usa el servicio de Google)."),
+              file=sys.stderr)
+        return 1
+    finally:
+        save_cache(cache)
+
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(result + "\n")
+            print(green(f"Guardado en {args.output}"))
+        except OSError as exc:
+            print(red(f"No puedo escribir {args.output}: {exc}"), file=sys.stderr)
+            return 1
+    else:
+        show(result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
